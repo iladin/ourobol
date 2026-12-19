@@ -364,7 +364,8 @@ static rtd rt_dmul(rtd a, rtd b)
 static rtd rt_ddiv(rtd a, rtd b)
 {
     rtd r;
-    int k;
+    rtw m, d;
+    int k, neg;
     if (b.v == 0)
         rt_fatal("division by zero");
     if (a.v == 0)
@@ -376,9 +377,23 @@ static rtd rt_ddiv(rtd a, rtd b)
         rt_dcut(&b, k);
     if (b.v == 0)
         rt_fatal("division by zero");
-    k = RT_DMAX - rt_ddigs(a.v);
-    r.v = a.v * rt_p10(k) / b.v;
-    r.s = a.s + k - b.s;
+    /* long division, one digit at a time, until the quotient has 38
+       digits or 38 decimal places: every quotient keeps all the digits
+       that fit, so two of them line up the way GnuCOBOL's do */
+    neg = (a.v < 0) != (b.v < 0);
+    m = a.v < 0 ? -a.v : a.v;
+    d = b.v < 0 ? -b.v : b.v;
+    r.v = m / d;
+    m %= d;
+    r.s = a.s - b.s;
+    while (m != 0 && r.s < RT_DMAX && rt_ddigs(r.v) < RT_DMAX) {
+        m *= 10;
+        r.v = r.v * 10 + m / d;
+        m %= d;
+        r.s++;
+    }
+    if (neg)
+        r.v = -r.v;
     return rt_dfit(r);
 }
 
