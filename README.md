@@ -71,6 +71,10 @@ is a loud error that names the feature, never silently wrong code.
 - Decimals: `V` in a `PICTURE`, decimal literals, `ROUNDED`, and
   quotients inside expressions, with GnuCOBOL's results for truncation,
   rounding and `REMAINDER`.
+- `STRING` (`DELIMITED BY`, `POINTER`, `ON OVERFLOW`), `UNSTRING`
+  (`DELIMITED BY [ALL] ... OR ...`, `DELIMITER IN`, `COUNT IN`, `POINTER`,
+  `TALLYING IN`, `ON OVERFLOW`) and `INSPECT` (`TALLYING`, `REPLACING`,
+  `CONVERTING`, `BEFORE`/`AFTER INITIAL`).
 - `PACKED-DECIMAL`/`COMP-3`, `BINARY`/`COMP`/`COMP-4`, `COMP-5` and
   `BINARY-CHAR`/`SHORT`/`LONG`/`DOUBLE` (`SIGNED`, `UNSIGNED`), with
   GnuCOBOL's bytes, so `REDEFINES` and group moves see what they would

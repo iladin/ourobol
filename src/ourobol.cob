@@ -418,7 +418,31 @@
        01 W-VERB                   PIC X(32).
       * FMT-OF: the format argument of item W-FX, as C text
        01 W-FX                     PIC 9(5).
+      * STRING, UNSTRING and INSPECT: label numbers, pending sending
+      * items, and the C text of the operands of one INSPECT phrase
+       01 W-SN                     PIC 9(5) VALUE 0.
+       01 W-SNK                    PIC 9(5).
+       01 W-SQN                    PIC 99.
+       01 W-HASP                   PIC X.
+       01 W-IKND                   PIC X.
+       01 W-IRCV                   PIC 99.
+       01 UP-TXT                   PIC X(1600).
+       01 UP-L                     PIC 9(4).
+       01 IC-TXT                   PIC X(1600).
+       01 IC-L                     PIC 9(4).
+       01 IP-TXT                   PIC X(1600).
+       01 IP-L                     PIC 9(4).
+       01 IR-TXT                   PIC X(1600).
+       01 IR-L                     PIC 9(4).
+       01 IB-TXT                   PIC X(1600).
+       01 IB-L                     PIC 9(4).
+       01 IA-TXT                   PIC X(1600).
+       01 IA-L                     PIC 9(4).
        01 W-ISUS                   PIC X.
+      * Y while ADD or SUBTRACT stores in place: an unsigned COMP-5
+      * item then wraps around below zero, where any other store takes
+      * the absolute value, as in GnuCOBOL
+       01 W-WRAP                   PIC X VALUE "N".
        01 W-FMT                    PIC X(16).
        01 W-FP                     PIC 99.
        01 W-D2                     PIC 99.
@@ -1005,8 +1029,14 @@
            MOVE S1-VL TO X-LEN
            MOVE S1-VAL TO X-TXT
            PERFORM O-X.
+      * the same, into the current builder, unless W-WRAP is Y
+       B-MVFLAG.
+           IF R-USE = "U" AND W-WRAP NOT = "Y"
+               MOVE "|8" TO W-LIT
+               PERFORM B-W
+           END-IF.
       * MOVE into an unsigned COMP-5 item takes the absolute value,
-      * where arithmetic wraps: format flag 8
+      * where ADD and SUBTRACT wrap: format flag 8
        O-MVFLAG.
            IF R-USE = "U"
                MOVE "|8" TO W-LIT
@@ -2738,6 +2768,7 @@
                MOVE "rt_dsz(" TO W-LIT
                PERFORM B-W
                PERFORM B-RALS
+               PERFORM B-MVFLAG
                MOVE ",~" TO W-LIT
                PERFORM B-W
                MOVE R-SCL TO W-NUM
@@ -2757,6 +2788,7 @@
                MOVE "rt_sz(" TO W-LIT
                PERFORM B-W
                PERFORM B-RALS
+               PERFORM B-MVFLAG
                MOVE ",~" TO W-LIT
                PERFORM B-W
                MOVE TD-TXT TO X-TXT
@@ -3642,7 +3674,9 @@
                    PERFORM O-S1VAL
                    MOVE ");" TO W-LIT
                    PERFORM O-W
-               WHEN S1-AL > 0 AND R-SCL NOT = 0
+      * a data item's text is read as GnuCOBOL reads it at run time;
+      * a literal's is copied, right-aligned, as cobc does
+               WHEN S1-AL > 0 AND (R-SCL NOT = 0 OR S1-KND = "D")
                    MOVE "rt_mvanv(" TO W-LIT
                    PERFORM O-W
                    PERFORM O-RALS
@@ -3962,7 +3996,22 @@
                WHEN "READ"
                    PERFORM ST-READ
                WHEN "NOT"
-                   PERFORM ST-NOT-AT-END
+                   IF NT-TXT = "ON" OR NT-TXT = "OVERFLOW"
+                       PERFORM ST-NOT-OVERFLOW
+                   ELSE
+                       PERFORM ST-NOT-AT-END
+                   END-IF
+               WHEN "STRING"
+                   PERFORM ST-STRING
+               WHEN "UNSTRING"
+                   PERFORM ST-UNSTRING
+               WHEN "INSPECT"
+                   PERFORM ST-INSPECT
+               WHEN "END-STRING"
+               WHEN "END-UNSTRING"
+                   MOVE "S" TO W-TT
+                   PERFORM POP-UNTIL
+                   PERFORM ADVANCE
                WHEN "END-READ"
                    MOVE "R" TO W-TT
                    PERFORM POP-UNTIL
@@ -4017,6 +4066,8 @@
            EVALUATE TRUE
                WHEN W-TT = "V" AND W-ST = 0
                    CONTINUE
+               WHEN W-TT = "S" AND W-ST = 0
+                   CONTINUE
                WHEN W-TT = "V" AND W-ST = 1
                    MOVE ")~{}" TO W-LIT
                    PERFORM O-LINE
@@ -4048,7 +4099,7 @@
                    MOVE "Y" TO W-STOP
                ELSE
                    IF W-TT NOT = "I" AND W-TT NOT = "E"
-                      AND W-TT NOT = "R"
+                      AND W-TT NOT = "R" AND W-TT NOT = "S"
                        MOVE "scope terminator crosses an open END-"
                            TO ER-MSG
                        PERFORM FATAL
@@ -4238,7 +4289,11 @@
                    MOVE OA-SCL TO V-SCL
                END-IF
                MOVE W-I TO W-SVTI2
+               IF W-NAME = "rt_add(" OR W-NAME = "rt_sub("
+                   MOVE "Y" TO W-WRAP
+               END-IF
                PERFORM GEN-STORE
+               MOVE "N" TO W-WRAP
                MOVE W-SVTI2 TO W-I
            END-PERFORM.
       *
@@ -4461,6 +4516,9 @@
                END-IF
                PERFORM CHECK-NO-SIZE-ERROR
                PERFORM OPEN-VALUE-BLOCK
+               IF W-REM = "Y"
+                   PERFORM SAVE-DIV-OPERANDS
+               END-IF
                MOVE SPACES TO W-LIT
                PERFORM STORE-TARGETS
                IF W-REM = "Y"
@@ -4468,10 +4526,10 @@
                END-IF
                PERFORM CLOSE-VALUE-BLOCK
            END-IF.
-      * remainder := dividend - quotient * divisor, the quotient cut
-      * to the decimal places of its GIVING item (in SV-GRP); dividend
-      * in BY, divisor in FR, remainder item in TM-GRP
-       GEN-REMAINDER.
+      * rtd rt_ra = dividend, rt_rb = divisor; (dividend in BY,
+      * divisor in FR), read before the quotient is stored, since the
+      * GIVING item may be one of them
+       SAVE-DIV-OPERANDS.
            MOVE BY-TXT TO TD-TXT
            MOVE BY-L TO TD-L
            MOVE BY-DIV TO TD-DIV
@@ -4484,20 +4542,28 @@
            MOVE FR-DIV TO TD-DIV
            MOVE FR-SCL TO TD-SCL
            PERFORM TO-DEC
+           PERFORM O-START
+           MOVE "rtd~rt_ra~=~" TO W-LIT
+           PERFORM O-W
+           MOVE DA-TXT TO X-TXT
+           MOVE DA-L TO X-LEN
+           PERFORM O-X
+           MOVE ",~rt_rb~=~" TO W-LIT
+           PERFORM O-W
+           MOVE DX-TXT TO X-TXT
+           MOVE DX-L TO X-LEN
+           PERFORM O-X
+           MOVE ";" TO W-LIT
+           PERFORM O-W
+           PERFORM O-NL.
+      * remainder := dividend - quotient * divisor, the quotient cut
+      * to the decimal places of its GIVING item (in SV-GRP), from the
+      * operands SAVE-DIV-OPERANDS kept; remainder item in TM-GRP
+       GEN-REMAINDER.
            MOVE SV-GRP TO R-GRP
            MOVE 6 TO B-IX
            PERFORM B-CLR
-           MOVE "rt_drem(" TO W-LIT
-           PERFORM B-W
-           MOVE DA-TXT TO X-TXT
-           MOVE DA-L TO X-LEN
-           PERFORM B-X
-           MOVE ",~" TO W-LIT
-           PERFORM B-W
-           MOVE DX-TXT TO X-TXT
-           MOVE DX-L TO X-LEN
-           PERFORM B-X
-           MOVE ",~" TO W-LIT
+           MOVE "rt_drem(rt_ra,~rt_rb,~" TO W-LIT
            PERFORM B-W
            MOVE R-SCL TO W-NUM
            PERFORM B-N
@@ -4545,6 +4611,7 @@
                        MOVE "Y" TO W-STOP
                    WHEN "E"
                    WHEN "R"
+                   WHEN "S"
                        PERFORM CLOSE-TOP
                    WHEN OTHER
                        MOVE "ELSE inside an unterminated statement"
@@ -4600,6 +4667,7 @@
                    WHEN "I"
                    WHEN "E"
                    WHEN "R"
+                   WHEN "S"
                        PERFORM CLOSE-TOP
                    WHEN OTHER
                        MOVE "WHEN inside an unterminated statement"
@@ -5325,6 +5393,728 @@
            MOVE X-TXT TO R-ADR
            MOVE X-LEN TO R-AL.
       *
+      *----------------------------------------------------------------
+      * STRING, UNSTRING, INSPECT. Their sending items come before the
+      * receiving item, so the C jumps ahead to set the receiving item
+      * up and back again:
+      *   goto SI_n; SB_n: ; <sending items> goto SE_n;
+      *   SI_n: <set up the receiving item>; goto SB_n; SE_n: ;
+      * Each statement opens an S scope: an ON OVERFLOW block when it
+      * has one, else nothing, so END-STRING always has its scope.
+      *----------------------------------------------------------------
+      * address and length of the operand in R, as C arguments, into
+      * the current builder
+       B-OBYTES.
+           EVALUATE TRUE
+               WHEN R-KND = "F" AND R-FIG NOT = "ALL"
+                   MOVE "rt_fb(" TO W-LIT
+                   PERFORM B-W
+                   MOVE R-FIG TO W-LIT
+                   PERFORM B-W
+                   MOVE "),~1" TO W-LIT
+                   PERFORM B-W
+               WHEN R-CLS = "C"
+                   MOVE "a condition name in a string statement"
+                       TO ER-MSG
+                   PERFORM FATAL
+               WHEN R-KND = "D" AND R-CLS = "N" AND R-USE NOT = "D"
+                   MOVE "packed or binary item in a string statement"
+                       TO ER-MSG
+                   PERFORM FATAL
+               WHEN R-AL > 0 AND R-NL > 0
+                   MOVE R-ADR TO X-TXT
+                   MOVE R-AL TO X-LEN
+                   PERFORM B-X
+                   MOVE ",~" TO W-LIT
+                   PERFORM B-W
+                   MOVE R-LNX TO X-TXT
+                   MOVE R-NL TO X-LEN
+                   PERFORM B-X
+               WHEN OTHER
+                   MOVE "expected an alphanumeric operand" TO ER-MSG
+                   PERFORM FATAL
+           END-EVALUATE.
+      * a line of C: W-LIT, then the operand in R, then ");"
+       O-OBYTES-CALL.
+           MOVE 6 TO B-IX
+           PERFORM B-CLR
+           PERFORM B-W
+           PERFORM B-OBYTES
+           MOVE ");" TO W-LIT
+           PERFORM B-W
+           PERFORM B-TOX
+           PERFORM O-START
+           PERFORM O-X
+           PERFORM O-NL.
+      * goto SI_n; SB_n: ;  (W-LIT holds S or U)
+       STR-JUMP-AHEAD.
+           ADD 1 TO W-SN
+           MOVE W-SN TO W-SNK
+           MOVE W-LIT TO W-MODE
+           PERFORM O-START
+           MOVE "goto~" TO W-LIT
+           PERFORM O-W
+           MOVE W-MODE TO W-LIT
+           PERFORM O-W
+           MOVE "I_" TO W-LIT
+           PERFORM O-W
+           MOVE W-SNK TO W-NUM
+           PERFORM O-N
+           MOVE ";~" TO W-LIT
+           PERFORM O-W
+           MOVE W-MODE TO W-LIT
+           PERFORM O-W
+           MOVE "B_" TO W-LIT
+           PERFORM O-W
+           PERFORM O-N
+           MOVE ":~;" TO W-LIT
+           PERFORM O-W
+           PERFORM O-NL.
+      * goto SE_n; SI_n: <set-up call> goto SB_n; SE_n: ;
+      * (W-MODE holds S or U, UP-TXT the set-up call)
+       STR-JUMP-BACK.
+           PERFORM O-START
+           MOVE "goto~" TO W-LIT
+           PERFORM O-W
+           MOVE W-MODE TO W-LIT
+           PERFORM O-W
+           MOVE "E_" TO W-LIT
+           PERFORM O-W
+           MOVE W-SNK TO W-NUM
+           PERFORM O-N
+           MOVE ";~" TO W-LIT
+           PERFORM O-W
+           MOVE W-MODE TO W-LIT
+           PERFORM O-W
+           MOVE "I_" TO W-LIT
+           PERFORM O-W
+           PERFORM O-N
+           MOVE ":~" TO W-LIT
+           PERFORM O-W
+           MOVE UP-TXT TO X-TXT
+           MOVE UP-L TO X-LEN
+           PERFORM O-X
+           MOVE "~goto~" TO W-LIT
+           PERFORM O-W
+           MOVE W-MODE TO W-LIT
+           PERFORM O-W
+           MOVE "B_" TO W-LIT
+           PERFORM O-W
+           MOVE W-SNK TO W-NUM
+           PERFORM O-N
+           MOVE ";~" TO W-LIT
+           PERFORM O-W
+           MOVE W-MODE TO W-LIT
+           PERFORM O-W
+           MOVE "E_" TO W-LIT
+           PERFORM O-W
+           PERFORM O-N
+           MOVE ":~;" TO W-LIT
+           PERFORM O-W
+           PERFORM O-NL.
+      * R must be a numeric data item with no decimal places
+       NEED-INT-ITEM.
+           IF R-KND NOT = "D" OR R-CLS NOT = "N" OR R-RM = "Y"
+               MOVE "expected a numeric data item" TO ER-MSG
+               PERFORM FATAL
+           END-IF
+           IF R-SCL NOT = 0
+               MOVE "a pointer or count with decimal places"
+                   TO ER-MSG
+               PERFORM FATAL
+           END-IF.
+      * R must be a data item that holds characters
+       NEED-CHAR-ITEM.
+           IF R-KND NOT = "D" OR R-CLS = "C"
+               MOVE "expected a data item" TO ER-MSG
+               PERFORM FATAL
+           END-IF
+           IF R-CLS = "N" AND R-USE NOT = "D" AND R-RM = "N"
+               MOVE "packed or binary item in a string statement"
+                   TO ER-MSG
+               PERFORM FATAL
+           END-IF.
+      * [WITH] POINTER p: UP-TXT := its value, or 1; W-HASP := Y/N;
+      * TM-GRP := p
+       STR-POINTER.
+           MOVE "N" TO W-HASP
+           MOVE "1LL" TO UP-TXT
+           MOVE 3 TO UP-L
+           IF CT-TXT = "WITH" AND CT-TYP = "W"
+               PERFORM ADVANCE
+               IF CT-TXT NOT = "POINTER"
+                   MOVE "expected POINTER" TO ER-MSG
+                   PERFORM FATAL
+               END-IF
+           END-IF
+           IF CT-TXT = "POINTER" AND CT-TYP = "W"
+               PERFORM ADVANCE
+               PERFORM PARSE-OPND
+               PERFORM NEED-INT-ITEM
+               MOVE R-VAL TO UP-TXT
+               MOVE R-VL TO UP-L
+               MOVE R-GRP TO TM-GRP
+               MOVE "Y" TO W-HASP
+           END-IF.
+      * store rt_ssp or rt_usp (in W-LIT) back into the pointer
+       STR-POINTER-BACK.
+           IF W-HASP = "Y"
+               MOVE W-LIT TO W-NAME
+               MOVE TM-GRP TO R-GRP
+               PERFORM O-START
+               MOVE "rt_sz(" TO W-LIT
+               PERFORM O-W
+               PERFORM O-RALS
+               MOVE ",~" TO W-LIT
+               PERFORM O-W
+               MOVE W-NAME TO W-LIT
+               PERFORM O-W
+               MOVE ");" TO W-LIT
+               PERFORM O-W
+               PERFORM O-NL
+           END-IF.
+      * [ON] OVERFLOW ... / NOT [ON] OVERFLOW ...: opens the S scope
+       STR-OVERFLOW.
+           IF CT-TXT = "ON" AND CT-TYP = "W" AND NT-TXT = "OVERFLOW"
+               PERFORM ADVANCE
+           END-IF
+           EVALUATE TRUE
+               WHEN CT-TXT = "OVERFLOW" AND CT-TYP = "W"
+                   PERFORM ADVANCE
+                   MOVE "if~(rt_ovf)~{" TO W-LIT
+                   PERFORM O-LINE
+                   MOVE 1 TO W-ST
+               WHEN CT-TXT = "NOT" AND CT-TYP = "W"
+                    AND (NT-TXT = "ON" OR NT-TXT = "OVERFLOW")
+                   PERFORM ADVANCE
+                   IF CT-TXT = "ON"
+                       PERFORM ADVANCE
+                   END-IF
+                   PERFORM ADVANCE
+                   MOVE "if~(!rt_ovf)~{" TO W-LIT
+                   PERFORM O-LINE
+                   MOVE 2 TO W-ST
+               WHEN OTHER
+                   MOVE 0 TO W-ST
+           END-EVALUATE
+           MOVE "S" TO W-TT
+           PERFORM PUSH-SCOPE.
+      * NOT ON OVERFLOW after the ON OVERFLOW statements
+       ST-NOT-OVERFLOW.
+           MOVE "N" TO W-STOP
+           PERFORM UNTIL W-STOP = "Y"
+               IF SC-N = 0
+                   MOVE "NOT ON OVERFLOW without its statement"
+                       TO ER-MSG
+                   PERFORM FATAL
+               END-IF
+               EVALUATE SC-TYP(SC-N)
+                   WHEN "S"
+                       MOVE "Y" TO W-STOP
+                   WHEN "I"
+                   WHEN "E"
+                   WHEN "R"
+                       PERFORM CLOSE-TOP
+                   WHEN OTHER
+                       MOVE "NOT ON OVERFLOW inside an open statement"
+                           TO ER-MSG
+                       PERFORM FATAL
+               END-EVALUATE
+           END-PERFORM
+           IF SC-ST(SC-N) NOT = 1
+               MOVE "NOT ON OVERFLOW without ON OVERFLOW" TO ER-MSG
+               PERFORM FATAL
+           END-IF
+           MOVE 2 TO SC-ST(SC-N)
+           SUBTRACT 1 FROM SC-N
+           MOVE "}~else~{" TO W-LIT
+           PERFORM O-LINE
+           ADD 1 TO SC-N
+           PERFORM ADVANCE
+           IF CT-TXT = "ON"
+               PERFORM ADVANCE
+           END-IF
+           PERFORM ADVANCE.
+      *
+       ST-STRING.
+           PERFORM ADVANCE
+           MOVE "S" TO W-LIT
+           PERFORM STR-JUMP-AHEAD
+           MOVE 0 TO W-SQN
+           PERFORM UNTIL CT-TXT = "INTO" AND CT-TYP = "W"
+               IF CT-TYP = "." OR CT-TYP = "E"
+                   MOVE "STRING needs INTO" TO ER-MSG
+                   PERFORM FATAL
+               END-IF
+               IF CT-TXT = "DELIMITED" AND CT-TYP = "W"
+                   IF W-SQN = 0
+                       MOVE "DELIMITED with no sending item"
+                           TO ER-MSG
+                       PERFORM FATAL
+                   END-IF
+                   PERFORM ADVANCE
+                   IF CT-TXT = "BY" AND CT-TYP = "W"
+                       PERFORM ADVANCE
+                   END-IF
+                   IF CT-TXT = "SIZE" AND CT-TYP = "W"
+                       PERFORM ADVANCE
+                       MOVE "rt_ssd(0,~-1);" TO W-LIT
+                       PERFORM O-LINE
+                   ELSE
+                       PERFORM PARSE-OPND
+                       MOVE "rt_ssd(" TO W-LIT
+                       PERFORM O-OBYTES-CALL
+                   END-IF
+                   MOVE 0 TO W-SQN
+               ELSE
+                   PERFORM PARSE-OPND
+                   MOVE "rt_ssq(" TO W-LIT
+                   PERFORM O-OBYTES-CALL
+                   ADD 1 TO W-SQN
+               END-IF
+           END-PERFORM
+           IF W-SQN > 0
+               MOVE "sending items with no DELIMITED" TO ER-MSG
+               PERFORM FATAL
+           END-IF
+           PERFORM ADVANCE
+           PERFORM PARSE-OPND
+           PERFORM NEED-CHAR-ITEM
+           IF R-CLS = "N" AND R-RM = "N"
+               MOVE "STRING into a numeric item" TO ER-MSG
+               PERFORM FATAL
+           END-IF
+           MOVE R-GRP TO SV-GRP
+           PERFORM STR-POINTER
+           MOVE "rt_ssp" TO W-LIT
+           PERFORM STR-POINTER-BACK
+           MOVE SV-GRP TO R-GRP
+           MOVE 6 TO B-IX
+           PERFORM B-CLR
+           MOVE "rt_ssb(" TO W-LIT
+           PERFORM B-W
+           PERFORM B-OBYTES
+           MOVE ",~" TO W-LIT
+           PERFORM B-W
+           MOVE UP-TXT TO X-TXT
+           MOVE UP-L TO X-LEN
+           PERFORM B-X
+           MOVE ");" TO W-LIT
+           PERFORM B-W
+           PERFORM B-TOX
+           MOVE X-TXT TO UP-TXT
+           MOVE X-LEN TO UP-L
+           MOVE "S" TO W-MODE
+           PERFORM STR-JUMP-BACK
+           PERFORM STR-OVERFLOW.
+      * S1 := an alphanumeric operand at rt_usf or rt_usdp (W-LIT)
+       S1-RUNTIME-TEXT.
+           MOVE SPACES TO S1-GRP
+           MOVE "D" TO S1-KND
+           MOVE "A" TO S1-CLS
+           MOVE "A" TO S1-PCL
+           MOVE 0 TO S1-ITM
+           MOVE "0" TO S1-SGN
+           MOVE "N" TO S1-RM
+           MOVE "N" TO S1-DIV
+           MOVE 0 TO S1-LTL
+           MOVE 0 TO S1-VL
+           MOVE 0 TO S1-SCL
+           MOVE "D" TO S1-USE
+           IF W-LIT = "rt_usf"
+               MOVE "rt_usf" TO S1-ADR
+               MOVE 6 TO S1-AL
+               MOVE "rt_usfl" TO S1-LNX
+               MOVE 7 TO S1-NL
+           ELSE
+               MOVE "rt_usdp" TO S1-ADR
+               MOVE 7 TO S1-AL
+               MOVE "rt_usdl" TO S1-LNX
+               MOVE 7 TO S1-NL
+           END-IF.
+      *
+       ST-UNSTRING.
+           PERFORM ADVANCE
+           PERFORM PARSE-OPND
+           PERFORM NEED-CHAR-ITEM
+           MOVE R-GRP TO SV-GRP
+           MOVE "rt_usclr();" TO W-LIT
+           PERFORM O-LINE
+           IF CT-TXT = "DELIMITED" AND CT-TYP = "W"
+               PERFORM ADVANCE
+               IF CT-TXT = "BY" AND CT-TYP = "W"
+                   PERFORM ADVANCE
+               END-IF
+               MOVE "N" TO W-STOP
+               PERFORM UNTIL W-STOP = "Y"
+                   MOVE "0" TO W-IKND
+                   IF CT-TXT = "ALL" AND CT-TYP = "W"
+                       MOVE "1" TO W-IKND
+                       PERFORM ADVANCE
+                   END-IF
+                   PERFORM PARSE-OPND
+                   MOVE 6 TO B-IX
+                   PERFORM B-CLR
+                   MOVE "rt_usd(" TO W-LIT
+                   PERFORM B-W
+                   PERFORM B-OBYTES
+                   MOVE ",~" TO W-LIT
+                   PERFORM B-W
+                   MOVE W-IKND TO W-LIT
+                   PERFORM B-W
+                   MOVE ");" TO W-LIT
+                   PERFORM B-W
+                   PERFORM B-TOX
+                   PERFORM O-START
+                   PERFORM O-X
+                   PERFORM O-NL
+                   IF CT-TXT = "OR" AND CT-TYP = "W"
+                       PERFORM ADVANCE
+                   ELSE
+                       MOVE "Y" TO W-STOP
+                   END-IF
+               END-PERFORM
+           END-IF
+           MOVE "INTO" TO W-NAME
+           PERFORM EXPECT-WORD
+           MOVE "U" TO W-LIT
+           PERFORM STR-JUMP-AHEAD
+           MOVE 0 TO W-IRCV
+           PERFORM IS-DATA-WORD
+           PERFORM UNTIL W-YES = "N"
+               PERFORM PARSE-OPND
+               PERFORM NEED-CHAR-ITEM
+               ADD 1 TO W-IRCV
+               MOVE "if~(rt_usn())~{" TO W-LIT
+               PERFORM O-LINE
+               ADD 1 TO SC-N
+               MOVE "rt_usf" TO W-LIT
+               PERFORM S1-RUNTIME-TEXT
+               PERFORM GEN-MOVE
+               IF CT-TXT = "DELIMITER" AND CT-TYP = "W"
+                   PERFORM ADVANCE
+                   IF CT-TXT = "IN" AND CT-TYP = "W"
+                       PERFORM ADVANCE
+                   END-IF
+                   PERFORM PARSE-OPND
+                   PERFORM NEED-CHAR-ITEM
+                   MOVE "rt_usdp" TO W-LIT
+                   PERFORM S1-RUNTIME-TEXT
+                   PERFORM GEN-MOVE
+               END-IF
+               IF CT-TXT = "COUNT" AND CT-TYP = "W"
+                   PERFORM ADVANCE
+                   IF CT-TXT = "IN" AND CT-TYP = "W"
+                       PERFORM ADVANCE
+                   END-IF
+                   PERFORM PARSE-OPND
+                   PERFORM NEED-INT-ITEM
+                   PERFORM O-START
+                   MOVE "rt_sz(" TO W-LIT
+                   PERFORM O-W
+                   PERFORM O-RALS
+                   MOVE ",~rt_usfl);" TO W-LIT
+                   PERFORM O-W
+                   PERFORM O-NL
+               END-IF
+               SUBTRACT 1 FROM SC-N
+               MOVE "}" TO W-LIT
+               PERFORM O-LINE
+               PERFORM IS-DATA-WORD
+           END-PERFORM
+           IF W-IRCV = 0
+               MOVE "UNSTRING needs a receiving item" TO ER-MSG
+               PERFORM FATAL
+           END-IF
+           MOVE "rt_use();" TO W-LIT
+           PERFORM O-LINE
+           PERFORM STR-POINTER
+           MOVE "rt_usp" TO W-LIT
+           PERFORM STR-POINTER-BACK
+           IF CT-TXT = "TALLYING" AND CT-TYP = "W"
+               PERFORM ADVANCE
+               IF CT-TXT = "IN" AND CT-TYP = "W"
+                   PERFORM ADVANCE
+               END-IF
+               PERFORM PARSE-OPND
+               PERFORM NEED-INT-ITEM
+               PERFORM O-START
+               MOVE "rt_sz(" TO W-LIT
+               PERFORM O-W
+               PERFORM O-RALS
+               MOVE ",~rt_add(" TO W-LIT
+               PERFORM O-W
+               MOVE R-VAL TO X-TXT
+               MOVE R-VL TO X-LEN
+               PERFORM O-X
+               MOVE ",~rt_ust));" TO W-LIT
+               PERFORM O-W
+               PERFORM O-NL
+           END-IF
+           MOVE SV-GRP TO R-GRP
+           MOVE 6 TO B-IX
+           PERFORM B-CLR
+           MOVE "rt_usb(" TO W-LIT
+           PERFORM B-W
+           PERFORM B-OBYTES
+           MOVE ",~" TO W-LIT
+           PERFORM B-W
+           MOVE UP-TXT TO X-TXT
+           MOVE UP-L TO X-LEN
+           PERFORM B-X
+           MOVE ");" TO W-LIT
+           PERFORM B-W
+           PERFORM B-TOX
+           MOVE X-TXT TO UP-TXT
+           MOVE X-LEN TO UP-L
+           MOVE "U" TO W-MODE
+           PERFORM STR-JUMP-BACK
+           PERFORM STR-OVERFLOW.
+      *
+       ST-INSPECT.
+           PERFORM ADVANCE
+           PERFORM PARSE-OPND
+           PERFORM NEED-CHAR-ITEM
+           MOVE "rt_ib(" TO W-LIT
+           PERFORM O-OBYTES-CALL
+           EVALUATE TRUE
+               WHEN CT-TXT = "TALLYING" AND CT-TYP = "W"
+                   PERFORM ADVANCE
+                   PERFORM INS-TALLY
+                   IF CT-TXT = "REPLACING" AND CT-TYP = "W"
+                       PERFORM ADVANCE
+                       PERFORM INS-REPLACE
+                   END-IF
+                   MOVE "rt_irun();" TO W-LIT
+                   PERFORM O-LINE
+               WHEN CT-TXT = "REPLACING" AND CT-TYP = "W"
+                   PERFORM ADVANCE
+                   PERFORM INS-REPLACE
+                   MOVE "rt_irun();" TO W-LIT
+                   PERFORM O-LINE
+               WHEN CT-TXT = "CONVERTING" AND CT-TYP = "W"
+                   PERFORM ADVANCE
+                   PERFORM INS-CONVERT
+               WHEN OTHER
+                   MOVE "expected TALLYING, REPLACING or CONVERTING"
+                       TO ER-MSG
+                   PERFORM FATAL
+           END-EVALUATE.
+      * X-TXT := "adr,~len" of the operand in R
+       INS-OPND-TEXT.
+           MOVE 6 TO B-IX
+           PERFORM B-CLR
+           PERFORM B-OBYTES
+           PERFORM B-TOX.
+      * BEFORE/AFTER [INITIAL] x, each at most once: IB and IA
+       INS-BA.
+           MOVE "0,~0" TO IB-TXT
+           MOVE 4 TO IB-L
+           MOVE "0,~0" TO IA-TXT
+           MOVE 4 TO IA-L
+           PERFORM UNTIL CT-TYP NOT = "W"
+                   OR (CT-TXT NOT = "BEFORE" AND CT-TXT NOT = "AFTER")
+               MOVE CT-TXT TO W-NAME
+               PERFORM ADVANCE
+               IF CT-TXT = "INITIAL" AND CT-TYP = "W"
+                   PERFORM ADVANCE
+               END-IF
+               PERFORM PARSE-OPND
+               PERFORM INS-OPND-TEXT
+               IF W-NAME = "BEFORE"
+                   MOVE X-TXT TO IB-TXT
+                   MOVE X-LEN TO IB-L
+               ELSE
+                   MOVE X-TXT TO IA-TXT
+                   MOVE X-LEN TO IA-L
+               END-IF
+           END-PERFORM.
+      * one line: W-LIT, then the texts in IC (tallying only), W-IKND,
+      * IP, IR (replacing only), IB, IA, then ");"
+       INS-EMIT.
+           MOVE 6 TO B-IX
+           PERFORM B-CLR
+           PERFORM B-W
+           IF W-LIT = "rt_it("
+               MOVE IC-TXT TO X-TXT
+               MOVE IC-L TO X-LEN
+               PERFORM B-X
+               MOVE ",~" TO W-LIT
+               PERFORM B-W
+           END-IF
+           MOVE W-IKND TO W-LIT
+           PERFORM B-W
+           MOVE ",~" TO W-LIT
+           PERFORM B-W
+           MOVE IP-TXT TO X-TXT
+           MOVE IP-L TO X-LEN
+           PERFORM B-X
+           MOVE ",~" TO W-LIT
+           PERFORM B-W
+           IF W-IRCV = 1
+               MOVE IR-TXT TO X-TXT
+               MOVE IR-L TO X-LEN
+               PERFORM B-X
+               MOVE ",~" TO W-LIT
+               PERFORM B-W
+           END-IF
+           MOVE IB-TXT TO X-TXT
+           MOVE IB-L TO X-LEN
+           PERFORM B-X
+           MOVE ",~" TO W-LIT
+           PERFORM B-W
+           MOVE IA-TXT TO X-TXT
+           MOVE IA-L TO X-LEN
+           PERFORM B-X
+           MOVE ");" TO W-LIT
+           PERFORM B-W
+           PERFORM B-TOX
+           PERFORM O-START
+           PERFORM O-X
+           PERFORM O-NL.
+      * W-YES := Y when CT starts another pattern: an operand that is
+      * not ALL, and not a counter followed by FOR
+       INS-MORE.
+           PERFORM IS-OPND-START
+           IF CT-TXT = "ALL" AND CT-TYP = "W"
+               MOVE "N" TO W-YES
+           END-IF
+           IF W-YES = "Y" AND NT-TXT = "FOR"
+               MOVE "N" TO W-YES
+           END-IF.
+      * TALLYING {counter FOR {CHARACTERS | {ALL | LEADING} x...}...}...
+      * W-IKND: 0 CHARACTERS, 1 ALL, 2 LEADING
+       INS-TALLY.
+           MOVE 0 TO W-IRCV
+           PERFORM IS-DATA-WORD
+           IF W-YES = "N" OR NT-TXT NOT = "FOR"
+               MOVE "TALLYING needs a counter and FOR" TO ER-MSG
+               PERFORM FATAL
+           END-IF
+           PERFORM UNTIL W-YES = "N" OR NT-TXT NOT = "FOR"
+               PERFORM PARSE-OPND
+               IF R-KND NOT = "D" OR R-CLS NOT = "N" OR R-RM = "Y"
+                   MOVE "TALLYING needs a numeric data item" TO ER-MSG
+                   PERFORM FATAL
+               END-IF
+               MOVE 6 TO B-IX
+               PERFORM B-CLR
+               PERFORM B-RALS
+               MOVE ",~" TO W-LIT
+               PERFORM B-W
+               MOVE R-SCL TO W-NUM
+               PERFORM B-N
+               PERFORM B-TOX
+               MOVE X-TXT TO IC-TXT
+               MOVE X-LEN TO IC-L
+               PERFORM ADVANCE
+               MOVE "N" TO W-STOP
+               PERFORM UNTIL W-STOP = "Y"
+                   EVALUATE TRUE
+                       WHEN CT-TXT = "CHARACTERS" AND CT-TYP = "W"
+                           PERFORM ADVANCE
+                           MOVE "0" TO W-IKND
+                           MOVE "0,~0" TO IP-TXT
+                           MOVE 4 TO IP-L
+                           PERFORM INS-BA
+                           MOVE "rt_it(" TO W-LIT
+                           PERFORM INS-EMIT
+                       WHEN (CT-TXT = "ALL" OR CT-TXT = "LEADING")
+                            AND CT-TYP = "W"
+                           IF CT-TXT = "ALL"
+                               MOVE "1" TO W-IKND
+                           ELSE
+                               MOVE "2" TO W-IKND
+                           END-IF
+                           PERFORM ADVANCE
+                           MOVE "Y" TO W-YES
+                           PERFORM UNTIL W-YES = "N"
+                               PERFORM PARSE-OPND
+                               PERFORM INS-OPND-TEXT
+                               MOVE X-TXT TO IP-TXT
+                               MOVE X-LEN TO IP-L
+                               PERFORM INS-BA
+                               MOVE "rt_it(" TO W-LIT
+                               PERFORM INS-EMIT
+                               PERFORM INS-MORE
+                           END-PERFORM
+                       WHEN OTHER
+                           MOVE "Y" TO W-STOP
+                   END-EVALUATE
+               END-PERFORM
+               PERFORM IS-DATA-WORD
+           END-PERFORM.
+      * REPLACING {CHARACTERS BY y | {ALL|LEADING|FIRST} {x BY y}...}
+      * W-IKND: 0 CHARACTERS, 1 ALL, 2 LEADING, 3 FIRST
+       INS-REPLACE.
+           MOVE 1 TO W-IRCV
+           MOVE "N" TO W-STOP
+           PERFORM UNTIL W-STOP = "Y"
+               EVALUATE TRUE
+                   WHEN CT-TXT = "CHARACTERS" AND CT-TYP = "W"
+                       PERFORM ADVANCE
+                       MOVE "0" TO W-IKND
+                       MOVE "0,~0" TO IP-TXT
+                       MOVE 4 TO IP-L
+                       MOVE "BY" TO W-NAME
+                       PERFORM EXPECT-WORD
+                       PERFORM PARSE-OPND
+                       PERFORM INS-OPND-TEXT
+                       MOVE X-TXT TO IR-TXT
+                       MOVE X-LEN TO IR-L
+                       PERFORM INS-BA
+                       MOVE "rt_ir(" TO W-LIT
+                       PERFORM INS-EMIT
+                   WHEN (CT-TXT = "ALL" OR CT-TXT = "LEADING"
+                         OR CT-TXT = "FIRST") AND CT-TYP = "W"
+                       EVALUATE CT-TXT
+                           WHEN "ALL"
+                               MOVE "1" TO W-IKND
+                           WHEN "LEADING"
+                               MOVE "2" TO W-IKND
+                           WHEN OTHER
+                               MOVE "3" TO W-IKND
+                       END-EVALUATE
+                       PERFORM ADVANCE
+                       MOVE "Y" TO W-YES
+                       PERFORM UNTIL W-YES = "N"
+                           PERFORM PARSE-OPND
+                           PERFORM INS-OPND-TEXT
+                           MOVE X-TXT TO IP-TXT
+                           MOVE X-LEN TO IP-L
+                           MOVE "BY" TO W-NAME
+                           PERFORM EXPECT-WORD
+                           PERFORM PARSE-OPND
+                           PERFORM INS-OPND-TEXT
+                           MOVE X-TXT TO IR-TXT
+                           MOVE X-LEN TO IR-L
+                           PERFORM INS-BA
+                           MOVE "rt_ir(" TO W-LIT
+                           PERFORM INS-EMIT
+                           PERFORM INS-MORE
+                       END-PERFORM
+                   WHEN OTHER
+                       MOVE "Y" TO W-STOP
+               END-EVALUATE
+           END-PERFORM.
+      * CONVERTING x TO y [BEFORE/AFTER ...]
+       INS-CONVERT.
+           PERFORM PARSE-OPND
+           PERFORM INS-OPND-TEXT
+           MOVE X-TXT TO IP-TXT
+           MOVE X-LEN TO IP-L
+           MOVE "TO" TO W-NAME
+           PERFORM EXPECT-WORD
+           PERFORM PARSE-OPND
+           PERFORM INS-OPND-TEXT
+           MOVE X-TXT TO IR-TXT
+           MOVE X-LEN TO IR-L
+           PERFORM INS-BA
+           MOVE 1 TO W-IRCV
+           MOVE "0" TO W-IKND
+           MOVE "rt_icv(" TO W-LIT
+           PERFORM INS-EMIT.
+      *
        ST-READ.
            PERFORM ADVANCE
            PERFORM FIND-FILE
@@ -5414,6 +6204,7 @@
                        MOVE "Y" TO W-STOP
                    WHEN "I"
                    WHEN "E"
+                   WHEN "S"
                        PERFORM CLOSE-TOP
                    WHEN OTHER
                        MOVE "NOT AT END inside an open statement"

@@ -76,6 +76,15 @@ that builds text owns one, so `PARSE-OPND` (builder 1) can call
   out to the performed paragraph.
 - **Subscripts and reference modification** are checked at run time
   (`rt_ix`, `rt_rs`, `rt_rl`).
+- **String statements** run in the runtime: `rt_ssq`/`rt_ssd` for
+  `STRING`, `rt_usd`/`rt_usn` for `UNSTRING`, `rt_it`/`rt_ir`/`rt_irun`
+  and `rt_icv` for `INSPECT`. `STRING` and `UNSTRING` name their sending
+  items before the receiving item, which the runtime needs first, so the
+  C jumps ahead to set the receiving item up and back again (`goto SI_n;
+  SB_n: ... SI_n: rt_ssb(...); goto SB_n;`), and the compiler never has
+  to hold a statement's C back. `UNSTRING` moves each field with the
+  ordinary `MOVE` code, so a numeric receiving item reads it as `MOVE`
+  would.
 
 ## Self-hosting
 

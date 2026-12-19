@@ -444,7 +444,7 @@ static void rt_dsz(unsigned char *p, int n, int sgn, int s, int rnd, rtd x)
     if (sgn > 1 && RT_USE(sgn) == 3) {
         while (d-- > 0)
             v *= 10;
-        rt_sz(p, n, sgn, (rtn)(unsigned long long)v);
+        rt_sz(p, n, sgn, (rtn)(long long)(unsigned long long)v);
         return;
     }
     v %= m;
@@ -680,6 +680,299 @@ static int rt_isalpha(const unsigned char *p, int n)
             return 0;
     }
     return 1;
+}
+
+/* ---- STRING, UNSTRING, INSPECT ---- */
+
+static int rt_ovf;          /* the last STRING or UNSTRING overflowed */
+
+/* a figurative constant as one byte: SPACE is rt_fb(32) */
+static const unsigned char *rt_fb(int c)
+{
+    static unsigned char b[256];
+    b[c] = (unsigned char)c;
+    return &b[c];
+}
+
+static int rt_find(const unsigned char *s, int sl, const unsigned char *d,
+                   int dl)
+{
+    int i;
+    if (dl <= 0)
+        return -1;
+    for (i = 0; i + dl <= sl; i++)
+        if (memcmp(s + i, d, (size_t)dl) == 0)
+            return i;
+    return -1;
+}
+
+/* STRING: rt_ssb sets up the receiving item and pointer, rt_ssq queues
+   a sending item, rt_ssd sends the queued items, each up to its first
+   delimiter (or whole, DELIMITED BY SIZE, when dl < 0) */
+static unsigned char *rt_sdst;
+static int rt_sdl, rt_sqn;
+static rtn rt_ssp;
+static const unsigned char *rt_sq[64];
+static int rt_sql[64];
+
+static void rt_ssb(unsigned char *d, int dl, rtn p)
+{
+    rt_sdst = d;
+    rt_sdl = dl;
+    rt_ssp = p;
+    rt_sqn = 0;
+    rt_ovf = p < 1 || p > dl;
+}
+
+static void rt_ssq(const unsigned char *s, int sl)
+{
+    if (rt_sqn == 64)
+        rt_fatal("STRING with more than 64 sending items");
+    rt_sq[rt_sqn] = s;
+    rt_sql[rt_sqn++] = sl;
+}
+
+static void rt_ssd(const unsigned char *d, int dl)
+{
+    int i, k;
+    for (i = 0; i < rt_sqn; i++) {
+        int n = rt_sql[i];
+        if (dl >= 0) {
+            int at = rt_find(rt_sq[i], n, d, dl);
+            if (at >= 0)
+                n = at;
+        }
+        for (k = 0; k < n && !rt_ovf; k++) {
+            if (rt_ssp > rt_sdl) {
+                rt_ovf = 1;
+                break;
+            }
+            rt_sdst[rt_ssp - 1] = rt_sq[i][k];
+            rt_ssp++;
+        }
+    }
+    rt_sqn = 0;
+}
+
+/* UNSTRING: rt_usclr and rt_usd set up the delimiters, rt_usb the
+   sending item and pointer; each rt_usn finds the next field (rt_usf,
+   rt_usfl) and the delimiter that ended it (rt_usdp, rt_usdl) for one
+   receiving item, and rt_use sets rt_ovf when characters are left */
+static const unsigned char *rt_us, *rt_usf, *rt_usdp;
+static int rt_usl, rt_usfl, rt_usdl, rt_udn;
+static rtn rt_usp, rt_ust;
+static const unsigned char *rt_ud[32];
+static int rt_udl[32], rt_uda[32];
+
+static void rt_usclr(void)
+{
+    rt_udn = 0;
+}
+
+static void rt_usd(const unsigned char *d, int dl, int all)
+{
+    if (rt_udn == 32)
+        rt_fatal("UNSTRING with more than 32 delimiters");
+    rt_ud[rt_udn] = d;
+    rt_udl[rt_udn] = dl;
+    rt_uda[rt_udn++] = all;
+}
+
+static void rt_usb(const unsigned char *s, int sl, rtn p)
+{
+    rt_us = s;
+    rt_usl = sl;
+    rt_usp = p;
+    rt_ust = 0;
+    rt_ovf = p < 1 || p > sl;
+}
+
+static int rt_usn(void)
+{
+    int start, i, j;
+    if (rt_ovf || rt_usp > rt_usl)
+        return 0;
+    start = (int)rt_usp - 1;
+    for (i = start; i < rt_usl; i++)
+        for (j = 0; j < rt_udn; j++) {
+            int dl = rt_udl[j], next;
+            if (dl <= 0 || i + dl > rt_usl
+                || memcmp(rt_us + i, rt_ud[j], (size_t)dl) != 0)
+                continue;
+            rt_usf = rt_us + start;
+            rt_usfl = i - start;
+            rt_usdp = rt_ud[j];
+            rt_usdl = dl;
+            next = i + dl;
+            if (rt_uda[j])
+                while (next + dl <= rt_usl
+                       && memcmp(rt_us + next, rt_ud[j], (size_t)dl) == 0)
+                    next += dl;
+            rt_usp = next + 1;
+            rt_ust++;
+            return 1;
+        }
+    rt_usf = rt_us + start;
+    rt_usfl = rt_usl - start;
+    rt_usdp = rt_us;
+    rt_usdl = 0;
+    rt_usp = rt_usl + 1;
+    rt_ust++;
+    return 1;
+}
+
+static void rt_use(void)
+{
+    if (!rt_ovf && rt_usp <= rt_usl)
+        rt_ovf = 1;
+}
+
+/* INSPECT: rt_ib names the item, rt_it adds a TALLYING phrase and rt_ir
+   a REPLACING phrase (kind 0 CHARACTERS, 1 ALL, 2 LEADING, 3 FIRST, each
+   with its BEFORE and AFTER INITIAL operands, 0 when absent), and
+   rt_irun runs the tallying, then the replacing, left to right */
+struct rt_iop {
+    int kind, rep, pl, rl, lo, hi, live;
+    const unsigned char *p, *r;
+    unsigned char *c;
+    int cl, cf, cs;
+    rtn n;
+};
+static struct rt_iop rt_io[32];
+static int rt_ion;
+static unsigned char *rt_ip;
+static int rt_ipl;
+
+static void rt_ib(unsigned char *p, int pl)
+{
+    rt_ip = p;
+    rt_ipl = pl;
+    rt_ion = 0;
+}
+
+/* the part of the item between AFTER INITIAL a and BEFORE INITIAL b */
+static void rt_irange(int *lo, int *hi, const unsigned char *b, int bl,
+                      const unsigned char *a, int al)
+{
+    *lo = 0;
+    *hi = rt_ipl;
+    if (a) {
+        int at = rt_find(rt_ip, rt_ipl, a, al);
+        *lo = at < 0 ? rt_ipl : at + al;
+    }
+    if (b) {
+        int at = rt_find(rt_ip + *lo, rt_ipl - *lo, b, bl);
+        if (at >= 0)
+            *hi = *lo + at;
+    }
+}
+
+static struct rt_iop *rt_iadd(int kind, const unsigned char *p, int pl,
+                              const unsigned char *b, int bl,
+                              const unsigned char *a, int al)
+{
+    struct rt_iop *o;
+    if (rt_ion == 32)
+        rt_fatal("INSPECT with more than 32 phrases");
+    o = &rt_io[rt_ion++];
+    memset(o, 0, sizeof *o);
+    o->kind = kind;
+    o->p = p;
+    o->pl = kind == 0 ? 1 : pl;
+    rt_irange(&o->lo, &o->hi, b, bl, a, al);
+    return o;
+}
+
+static void rt_it(unsigned char *c, int cl, int cf, int cs, int kind,
+                  const unsigned char *p, int pl, const unsigned char *b,
+                  int bl, const unsigned char *a, int al)
+{
+    struct rt_iop *o = rt_iadd(kind, p, pl, b, bl, a, al);
+    o->c = c;
+    o->cl = cl;
+    o->cf = cf;
+    o->cs = cs;
+}
+
+static void rt_ir(int kind, const unsigned char *p, int pl,
+                  const unsigned char *r, int rl, const unsigned char *b,
+                  int bl, const unsigned char *a, int al)
+{
+    struct rt_iop *o = rt_iadd(kind, p, pl, b, bl, a, al);
+    o->rep = 1;
+    o->r = r;
+    o->rl = rl;
+}
+
+static void rt_ipass(int rep)
+{
+    int i = 0, k, j;
+    for (k = 0; k < rt_ion; k++)
+        rt_io[k].live = 1;
+    while (i < rt_ipl) {
+        int hit = -1;
+        for (k = 0; k < rt_ion && hit < 0; k++) {
+            struct rt_iop *o = &rt_io[k];
+            if (o->rep != rep || !o->live || i < o->lo || i >= o->hi)
+                continue;
+            if (o->kind == 0 || (i + o->pl <= o->hi
+                                 && memcmp(rt_ip + i, o->p,
+                                           (size_t)o->pl) == 0))
+                hit = k;
+            else if (o->kind == 2)
+                o->live = 0;
+        }
+        if (hit < 0) {
+            i++;
+            continue;
+        }
+        for (j = 0; j < rt_ion; j++)
+            if (j != hit && rt_io[j].kind == 2 && i >= rt_io[j].lo
+                && i < rt_io[j].hi)
+                rt_io[j].live = 0;
+        {
+            struct rt_iop *o = &rt_io[hit];
+            if (rep) {
+                for (j = 0; j < o->pl; j++)
+                    rt_ip[i + j] = o->r[o->rl == o->pl ? j : 0];
+            } else
+                o->n++;
+            if (o->kind == 3)
+                o->live = 0;
+            i += o->pl;
+        }
+    }
+}
+
+static void rt_irun(void)
+{
+    int k, s;
+    rt_ipass(0);
+    for (k = 0; k < rt_ion; k++)
+        if (!rt_io[k].rep) {
+            rtn n = rt_io[k].n;
+            for (s = 0; s < rt_io[k].cs; s++)
+                n = rt_mul(n, 10);
+            rt_sz(rt_io[k].c, rt_io[k].cl, rt_io[k].cf,
+                  rt_add(rt_gz(rt_io[k].c, rt_io[k].cl, rt_io[k].cf), n));
+        }
+    rt_ipass(1);
+}
+
+/* INSPECT ... CONVERTING f TO t (kind is unused) */
+static void rt_icv(int kind, const unsigned char *f, int fl,
+                   const unsigned char *t, int tl, const unsigned char *b,
+                   int bl, const unsigned char *a, int al)
+{
+    int lo, hi, i, k;
+    (void)kind;
+    rt_irange(&lo, &hi, b, bl, a, al);
+    for (i = lo; i < hi; i++)
+        for (k = 0; k < fl; k++)
+            if (rt_ip[i] == f[k]) {
+                rt_ip[i] = t[tl == fl ? k : 0];
+                break;
+            }
 }
 
 /* ---- DISPLAY ---- */

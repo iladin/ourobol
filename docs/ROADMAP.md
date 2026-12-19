@@ -103,7 +103,7 @@ scaled integers, so `1 / 3 * 3` is 0.99 here as in GnuCOBOL. `P` in a
 `PICTURE` is still refused by name: GnuCOBOL 3.1.2 prints `P` items in
 ways that need their own tests, and crustsmith never writes one.
 
-## 3. String statements
+## 3. String statements (done)
 
 `STRING` (with `POINTER` and `ON OVERFLOW`), `UNSTRING` (`DELIMITED BY
 [ALL]` lists, `COUNT`, `TALLYING`), `INSPECT` (`TALLYING`, `REPLACING`,
@@ -113,7 +113,19 @@ ways that need their own tests, and crustsmith never writes one.
 that must leave the rest of its receiver alone (a bug crustsmith found in
 cobol2rust), and no program in `make demand` stops on one.
 
-## 4. Packed and binary storage (done, but for the last condition)
+**Done**: tests 18 to 20 match GnuCOBOL 3.1.2, test 18 with a `STRING`
+that leaves the rest of its receiver alone, and `make demand` compiles
+all 500 programs. Run against GnuCOBOL as they are generated, 455 of the
+500 give the same output. The other 45 all do arithmetic on text written
+into a number through `REDEFINES` (the ones checked did), where the two
+read the bytes differently. Without `REDEFINES` (`--no-redefines`), 900
+of 900 programs match. Found on the way and fixed: a `MOVE` of a data
+item's text into a number now reads it as GnuCOBOL does at run time,
+`DIVIDE ... GIVING x REMAINDER y` reads its operands before storing `x`,
+and an unsigned `COMP-5` item wraps below zero only in `ADD` and
+`SUBTRACT`, as in GnuCOBOL.
+
+## 4. Packed and binary storage (done)
 
 - `PACKED-DECIMAL`/`COMP-3` first, since crustsmith can't leave it out,
   then `BINARY`/`COMP`, `COMP-5`, `BINARY-CHAR`/`SHORT`/`LONG`/`DOUBLE`,
@@ -130,9 +142,8 @@ its bytes in hex matches GnuCOBOL, arithmetic on every usage passes, and
 bytes in hex through `REDEFINES`, test 16 covers arithmetic, truncation
 and wraparound, and both match GnuCOBOL 3.1.2. Integer intermediates
 became 128-bit, because products of `BINARY-DOUBLE` values overflowed 64.
-`make demand` does not compile the 500 yet: every one of them now stops
-on a string statement and nothing earlier (`make demand` at `afe2945`),
-so milestone 3 is the last one in their way. Still refused by name:
+`make demand` compiled all 500 once milestone 3 was in. Still refused by
+name:
 `COMP-1`, `COMP-2` and the other float and pointer usages, and a `USAGE`
 on a group item.
 
